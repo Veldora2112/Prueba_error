@@ -1,5 +1,8 @@
 #include "HardwareSerial.h"
 #include <Arduino.h>
+#include <atomic>
+#include <cstdint>
+#include <ratio>
 #include "DHTesp.h"
 // Declaracion para el funcionamiento del Sesnor DHT22
 const int DHT_PIN = 15;
@@ -7,8 +10,14 @@ DHTesp dhtSensor;
 const byte MQ = 34; // pin analogico del sensor MQ
 
 const byte buzzer = 33; // Pin del Buzer
+const byte canalBuzzer = 0;
 const byte IR = 35; // Pin del Sensor IR
 
+
+
+//Definicion de los ESTADOS
+enum ESTADO {VIGILANCIA, SOSPECHA, ALERTA_CONFIRMADA, ERROR};
+ESTADO estadoActual = VIGILANCIA;
 const uint8_t  N_FILTRO     = 5;       
 const bool     USAR_MEDIANA = false;   // false: media movil | true: mediana
 
@@ -30,7 +39,12 @@ float ventana[N_FILTRO];
 byte idx_ventana = 0;
 int indice = 0;
 bool ventana_llena = false;
-byte muestras_validas = 0;
+unsigned muestras_validasMQ = 0;
+byte MQlocales_invalidas;
+unsigned muestras_invalidasMQ = 0;
+unsigned muestas_validasDHT = 0;
+unsigned muestras_invalidasDHT = 0;
+const unsigned short out = 10000;
 
 //=============================
 //INICIO DE DATOS DE MQ-2
@@ -96,9 +110,12 @@ TempAndHumidity  data = dhtSensor.getTempAndHumidity();
 //Definicion del tiempo de muestreo para cada sensor
 const int muestreoMS = 500;
 const int muestreoDHT = 2000;
-const int muestreoIR = 100;
+const int muestreoIR = 500;
 const int muestreoMQ = 3000;
 
+unsigned long muestraMQ = 0;
+unsigned long muestraIR = 0;
+unsigned long muestraDHT = 0;
 // ---------------------------------------------------------------------------
 //Funcion provisional ya que no hay sensor IR en Wokwi
 byte LecturaIR(){ 
@@ -115,6 +132,30 @@ byte LecturaIR(){
     }
     return distancia;
 }
+int lecturaMQ(){
+    int mV = leer_mv();
+    int filtrado = filtrar(mV);
+    return filtrado;
+}
+
+void cambioEstado(ESTADO actual){
+    estadoActual = actual;
+    // Agregar print para ver el cambio de estado 
+}
+/*
+void avisar(bool encender) {              // zumbador pasivo: tono, no nivel
+  if (encender) tone(buzzer, 2000);
+  else noTone(buzzer);
+}
+*/
+
+void avisar(bool encender) {              // zumbador pasivo: tono, no nivel
+  if (encender) {
+    ledcWriteTone(canalBuzzer, 2000);     // Emite el tono de 2000 Hz
+  } else {
+    ledcWriteTone(canalBuzzer, 0);        // Frecuencia 0 para silenciar (equivale a noTone)
+  }
+}
 
 void setup() {
     Serial.begin(115200);
@@ -122,12 +163,89 @@ void setup() {
     analogSetPinAttenuation(MQ, ADC_11db);
     //pinMode(IR, INPUT_PULLUP); 
     pinMode(IR, INPUT);
+    //pinMode(buzzer, OUTPUT);
+    // Inicializa el canal 0 a 2000Hz con resolución de 8 bits
+    ledcSetup(canalBuzzer, 2000, 8);
+    ledcAttachPin(buzzer, canalBuzzer);
 
 }
 
 void loop() {
+    /*
+    1. Recopilacion de datos
+    2. FMS (funcion interna la cual debe de cambiar el estado, no cambiarlo manualmente )
+    3. Actuador
+    Composicion del loop para un correcto funcionamiento, 
+    */
 
-    TempAndHumidity  data = dhtSensor.getTempAndHumidity(); //datos de DHT22
-    byte estadoIR = LecturaIR;
+    unsigned long tiempo = millis();
+    int MQfiltrado;
+    float resistenciaMQ;
+    byte estadoIR;
+    byte t;
+    byte h;
+    unsigned short tiempo_sospecha;
+    bool senal;
+    //primer condicional: Ingesta de datos de MQ
+    if (tiempo - muestraMQ > muestreoMQ){
+        muestraMQ = tiempo;
+        MQfiltrado = lecturaMQ();
+        resistenciaMQ = resistencia_kohm(MQfiltrado);
+
+        if (resistenciaMQ == -1.0) {
+            muestras_invalidasMQ += 1;
+            MQlocales_invalidas += 1;
+        }
+        else muestras_validasMQ += 1;
+        //agregar print para json
+    }
     
+    //segundo condicional: recopilacion de dato del IR
+    if (tiempo - muestraIR > muestreoIR){
+        //estadoIR = digitalRead(IR);
+        estadoIR = LecturaIR();
+    }
+
+
+    //tercer condicional: recopilacion de datos de DHT
+    if (tiempo - muestraDHT > muestreoDHT){
+        TempAndHumidity  data = dhtSensor.getTempAndHumidity();
+        t = data.temperature;
+        h = data.humidity;
+        //agregar condicional para aumentar muestras invalidas
+        //agregar print para json
+    }
+
+    switch (estadoActual) {
+        case VIGILANCIA:
+            Serial.println("Estado VIGILANCIA");
+            senal = false;
+            if (resistenciaMQ <= 3.5 || estadoIR == 0) cambioEstado(SOSPECHA);
+            else if (resistenciaMQ <= 3.5 && estadoIR == 0 ) cambioEstado(ALERTA_CONFIRMADA);
+            else if(muestras_invalidasMQ == 3){
+                MQlocales_invalidas = 0;
+                cambioEstado(ERROR);
+            }
+            break;
+        case SOSPECHA:
+            Serial.println("Estado SOSPECHA");
+            senal = false;
+            tiempo_sospecha = millis();
+            if (resistenciaMQ <= 3.5 && estadoIR == 0 ) cambioEstado(ALERTA_CONFIRMADA);
+            else if (tiempo_sospecha >= out) cambioEstado(VIGILANCIA);
+            break;
+        case ALERTA_CONFIRMADA:
+            Serial.println("Estado ALERTA");
+            senal = true;
+            avisar(senal);
+            if (estadoIR == 1 && resistenciaMQ >= 4) cambioEstado(VIGILANCIA);
+            else if (resistenciaMQ >= 1.7 && estadoIR == 1) cambioEstado(SOSPECHA);
+            break;
+        case ERROR:
+            Serial.println("Estado ERROR");
+            if (MQlocales_invalidas < 3 ) cambioEstado(VIGILANCIA);
+            break;
+    }
+
+    delay(3000);
 }
